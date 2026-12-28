@@ -252,10 +252,10 @@ The library supports `psr/log` 1, 2 and 3. The examples below use the `psr/log` 
 ```php
 <?php
 
-use Psr\Log\LoggerInterface;
-use Psr\Log\LogLevel;
+use CrazyGoat\RabbitStream\StreamConnection;
+use Psr\Log\AbstractLogger;
 
-class SimpleFileLogger implements LoggerInterface
+class SimpleFileLogger extends AbstractLogger
 {
     private $handle;
     

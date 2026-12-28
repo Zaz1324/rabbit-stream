@@ -722,15 +722,18 @@ $connection->readLoop();
 ### Connection with Custom Logger
 
 ```php
-use Psr\Log\LoggerInterface;
+use CrazyGoat\RabbitStream\StreamConnection;
+use Psr\Log\AbstractLogger;
+use Psr\Log\LogLevel;
 
-class DebugLogger implements LoggerInterface
+class DebugLogger extends AbstractLogger
 {
-    public function debug(string $message, array $context = []): void
+    public function log($level, string|\Stringable $message, array $context = []): void
     {
-        echo "[DEBUG] $message\n";
+        if ($level === LogLevel::DEBUG) {
+            echo "[DEBUG] $message\n";
+        }
     }
-    // ... implement other LoggerInterface methods
 }
 
 $connection = new StreamConnection(
