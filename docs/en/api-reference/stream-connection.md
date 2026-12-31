@@ -629,17 +629,46 @@ Thrown when frame parsing fails.
 
 ### Basic Connection
 
+`connect()` opens only the TCP (or TLS) connection. The broker accepts `OpenRequestV1` after the full handshake. `Connection::create()` does these steps for you.
+
 ```php
 use CrazyGoat\RabbitStream\StreamConnection;
 use CrazyGoat\RabbitStream\Request\OpenRequestV1;
+use CrazyGoat\RabbitStream\Request\PeerPropertiesRequestV1;
+use CrazyGoat\RabbitStream\Request\SaslAuthenticateRequestV1;
+use CrazyGoat\RabbitStream\Request\SaslHandshakeRequestV1;
+use CrazyGoat\RabbitStream\Request\TuneRequestV1;
+use CrazyGoat\RabbitStream\Response\TuneResponseV1;
 
 $connection = new StreamConnection('localhost', 5552);
 $connection->connect();
 
-// Open the connection
-$connection->sendMessage(new OpenRequestV1('my-app'));
-$response = $connection->readMessage(5.0);
+// 1. Peer properties
+$connection->sendMessage(new PeerPropertiesRequestV1());
+$connection->readMessage(5.0);
+
+// 2. SASL handshake: the broker lists its mechanisms
+$connection->sendMessage(new SaslHandshakeRequestV1());
+$connection->readMessage(5.0);
+
+// 3. SASL authenticate
+$connection->sendMessage(new SaslAuthenticateRequestV1('PLAIN', 'guest', 'guest'));
+$connection->readMessage(5.0);
+
+// 4. Tune: the broker sends its limits, and the client answers
+$tune = $connection->readMessage(5.0);
+if (!$tune instanceof TuneRequestV1) {
+    throw new \RuntimeException('Expected a Tune frame, got ' . $tune::class);
+}
+$connection->setHeartbeatInterval($tune->getHeartbeat());
+$connection->sendMessage(new TuneResponseV1($tune->getFrameMax(), $tune->getHeartbeat()));
+
+// 5. Open the virtual host
+$connection->sendMessage(new OpenRequestV1('/'));
+$connection->readMessage(5.0);
 ```
+
+See [Connection Lifecycle](../guide/connection-lifecycle.md#connection-handshake-sequence) for each step.
 
 ### Publishing with Confirmations
 
@@ -648,7 +677,7 @@ use CrazyGoat\RabbitStream\Request\DeclarePublisherRequestV1;
 use CrazyGoat\RabbitStream\Request\PublishRequestV1;
 use CrazyGoat\RabbitStream\VO\PublishedMessage;
 
-// $connection is the StreamConnection from the previous example.
+// $connection is the StreamConnection from the previous example, after the handshake.
 // The stream 'my-stream' must exist before DeclarePublisher (see createStream()).
 // Register publisher with callbacks
 $connection->registerPublisher(
