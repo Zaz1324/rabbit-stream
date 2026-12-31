@@ -27,6 +27,9 @@ class Consumer
         int $maxDecodeDepth = AmqpDecoder::MAX_RECURSION_DEPTH,
         ?callable $onClose = null,
         bool $verifyCrc = true,
+        ?callable $postFilter = null,
+        ?float $autoCommitIntervalSeconds = null,
+        ?LoggerInterface $logger = null,
     );
     
     // Reading methods
@@ -118,6 +121,11 @@ foreach ($consumer->read() as $message) {
     }
 }
 ```
+
+The `Consumer` constructor also takes an optional PSR-3 `$logger` (default: a
+`NullLogger`). `Connection::createConsumer()` passes the logger of the connection,
+also for the partitions of a super stream. The consumer logs one warning when it
+restarts on a recreated stream, see [`wasStreamRecreated()`](#wasstreamrecreated).
 
 ### OffsetSpec Factory Methods
 
@@ -549,6 +557,45 @@ public function getResubscribeCount(): int
 How many times the subscription has been successfully re-established after a
 `MetadataUpdate`.
 
+### wasStreamRecreated()
+
+```php
+public function wasStreamRecreated(): bool
+```
+
+Whether this consumer restarted from its initial `OffsetSpec` because the stream
+was deleted and recreated. Offsets that the application saved for the old stream
+are then no longer valid. This method is on the `Consumer` class only, not on
+`ConsumerInterface`, which `createConsumer()` and `getConsumers()` return. Check the
+class first:
+
+```php
+if ($consumer instanceof Consumer && $consumer->wasStreamRecreated()) {
+    // Drop offsets and state saved for the old stream.
+}
+```
+
+- The value becomes `true` when the re-subscribe to the recreated stream succeeds.
+  While the stream is still missing it is `false`.
+- It stays `true` for the lifetime of the consumer, also after a later leader move
+  or reconnect. A second recreate does not change it, but it logs a new warning.
+- A leader move normally does not set it and logs nothing. In rare cases a healthy
+  stream looks shorter than what was consumed, see
+  [`resubscribeIfLost()`](#resubscribeiflost). The consumer then restarts, and this
+  restart also sets the value and logs the warning. Before you delete saved state that
+  you cannot rebuild, check that the stream really is a new one.
+- `false` is not a proof that the stream is the same. See the detection limit under
+  [`resubscribeIfLost()`](#resubscribeiflost). Also, a consumer that has processed no
+  message (since its creation or its last restart) does not probe the stream: it sees
+  a recreate only when a re-subscribe meets the missing stream.
+
+Each restart logs one warning, also when the re-subscribe needed several attempts.
+The context has `subscriptionId`, `stream` and `lastOffset` (the last processed
+offset in the old stream, or `null` when no message was processed).
+
+After a restart the consumer forgets its position in the old stream, so a later loss
+or auto-commit does not use the old offset on the new stream.
+
 ### resubscribeIfLost()
 
 ```php
@@ -557,8 +604,9 @@ public function resubscribeIfLost(): bool
 
 Attempts one re-subscribe right now, instead of waiting for the next
 `read()`/`readOne()`. Returns `true` when the subscription is live (or was
-never lost) and `false` when the stream is still missing and the next attempt
-has been scheduled (back-off grows from 50 ms to 1 s). Broker errors other
+never lost) and `false` when the stream is still missing, or its statistics are not
+settled after a leader election, and the next attempt has been scheduled (back-off
+grows from 50 ms to 1 s). Broker errors other
 than `STREAM_NOT_EXIST`/`STREAM_NOT_AVAILABLE` are thrown as a
 `ProtocolException`.
 
@@ -566,14 +614,21 @@ The resume position is chosen automatically: right after the last processed
 message after a leader move, or the consumer's initial `OffsetSpec` when the
 stream was deleted and created again. When the client services the
 `MetadataUpdate`, a `StreamStats` probe runs: `STREAM_NOT_EXIST` or an empty
-stream (`committed_offset` -1) proves the recreate, and a recreated stream that
+stream (`committed_offset` and `last_chunk_id` both -1) proves the recreate, and a recreated stream that
 is shorter than what was consumed is caught by its committed offset. The probe
 is one synchronous round trip with a 5 s timeout, so the call that services the
 frame can overrun its own timeout by up to that value. A recreate that is
 already repopulated when the frame is serviced looks like a healthy stream and
-is not detected. The `-1` answer was verified on RabbitMQ 4.4; on a broker that
-reports it differently (RabbitMQ 3.9 or higher is supported) the previous
-committed-offset check applies.
+is not detected.
+
+`committed_offset` -1 with a `last_chunk_id` of 0 or more is not a recreate: a healthy
+replicated stream reports it for a short time after a leader election. The consumer
+then retries until the statistics are settled. A stream that is still confirming its
+log, or a new or lagging replica, can in rare cases look shorter than what was
+consumed. The consumer then restarts and delivers messages again, because the opposite
+mistake skips messages. This restart also sets `wasStreamRecreated()` and logs the
+warning. Brokers before RabbitMQ 4.3 do not report `committed_offset`:
+only `STREAM_NOT_EXIST` proves a recreate there.
 
 See [Consuming → Stream Deleted or Leader Moved](../guide/consuming.md#9-stream-deleted-or-leader-moved-metadataupdate).
 

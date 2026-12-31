@@ -24,6 +24,8 @@ use CrazyGoat\RabbitStream\Response\QueryOffsetResponseV1;
 use CrazyGoat\RabbitStream\StreamConnection;
 use CrazyGoat\RabbitStream\Util\ReferenceLength;
 use CrazyGoat\RabbitStream\VO\OffsetSpec;
+use Psr\Log\LoggerInterface;
+use Psr\Log\NullLogger;
 use Throwable;
 
 /**
@@ -226,6 +228,9 @@ class Consumer implements ConsumerInterface
      *                            disable only in throughput-critical deployments
      *                            that accept the risk of silently consuming
      *                            corrupted chunks.
+     * @param LoggerInterface|null $logger PSR-3 logger for warnings (a restart after the
+     *                            stream was recreated, see wasStreamRecreated());
+     *                            defaults to a NullLogger.
      * @throws InvalidArgumentException If $maxBufferSize is not positive, $initialCredit
      *                            is outside 1..MAX_CREDIT, $creditWindowBytes is
      *                            negative, $maxDecodeDepth is below 1,
@@ -260,6 +265,7 @@ class Consumer implements ConsumerInterface
         private readonly bool $verifyCrc = true,
         ?callable $postFilter = null,
         private readonly ?float $autoCommitIntervalSeconds = null,
+        ?LoggerInterface $logger = null,
     ) {
         $this->onClose = $onClose !== null ? \Closure::fromCallable($onClose) : null;
         $this->postFilter = $postFilter !== null ? \Closure::fromCallable($postFilter) : null;
@@ -296,6 +302,7 @@ class Consumer implements ConsumerInterface
         $this->active = !$this->singleActiveConsumer;
         $this->subscription = new ConsumerSubscription(
             $this->connection,
+            $this->subscriptionId,
             $this->stream,
             $this->offset,
             $this->filterValues,
@@ -304,6 +311,7 @@ class Consumer implements ConsumerInterface
             $this->name,
             $this->superStream,
             $this->resetDeliveryState(...),
+            $logger ?? new NullLogger(),
         );
         $this->subscribe();
     }
@@ -358,6 +366,35 @@ class Consumer implements ConsumerInterface
     public function getResubscribeCount(): int
     {
         return $this->subscription->getResubscribeCount();
+    }
+
+    /**
+     * Whether this consumer restarted from its initial OffsetSpec because the
+     * stream was deleted and recreated.
+     *
+     * A restart delivers the new stream from the initial OffsetSpec, so offsets
+     * the application saved for the old stream are no longer valid. The value
+     * becomes true when the re-subscribe to the recreated stream succeeds, and
+     * it stays true for the lifetime of this consumer, also after a later leader
+     * move or reconnect. While the stream is still missing it is false. Each
+     * restart also logs one warning.
+     *
+     * A leader move normally gives no signal. In rare cases a healthy stream looks
+     * shorter than what was consumed (a slow quorum after an election, or a new or
+     * lagging replica). The consumer then restarts, and this restart also sets the
+     * value and logs the warning.
+     *
+     * A recreated stream that already grew past the last processed offset before
+     * the client serviced the MetadataUpdate cannot be detected. A consumer that
+     * has processed no message (since its creation or its last restart) sees a
+     * recreate only when a re-subscribe meets the missing stream. So false is not a
+     * proof that the stream is the same.
+     *
+     * @return bool True once this consumer restarted on a recreated stream.
+     */
+    public function wasStreamRecreated(): bool
+    {
+        return $this->subscription->wasStreamRecreated();
     }
 
     private function onStreamUnavailable(): void
@@ -425,8 +462,9 @@ class Consumer implements ConsumerInterface
      * still missing/unavailable and the next attempt is scheduled (back-off).
      *
      * @return bool True when the subscription is live again (or was never lost),
-     *                            false when the stream is still unavailable and a
-     *                            retry has been scheduled.
+     *                            false when the stream is still unavailable, or its
+     *                            statistics are not settled after a leader election,
+     *                            and a retry has been scheduled.
      * @throws ProtocolException If the broker rejects the re-subscribe with any
      *                            error other than STREAM_NOT_EXIST / STREAM_NOT_AVAILABLE.
      * @throws UnexpectedResponseException If the StreamStats reply used to pick the
@@ -444,7 +482,15 @@ class Consumer implements ConsumerInterface
         $resubscribed = $this->subscription->resubscribeIfLost(
             $this->hasProcessedMessage,
             $this->lastOffset,
-            function (OffsetSpec $offset): void {
+            function (OffsetSpec $offset, bool $streamRecreated): void {
+                if ($streamRecreated) {
+                    // The position belongs to the old stream. Forget it before the
+                    // Subscribe: a ConsumerUpdate that arrives while waiting for the
+                    // reply, a later resume and close() must not use it.
+                    $this->hasProcessedMessage = false;
+                    $this->lastOffset = 0;
+                    $this->messagesProcessed = 0;
+                }
                 $this->sendSubscribe($offset);
             },
         );
@@ -1125,13 +1171,15 @@ class Consumer implements ConsumerInterface
             // one the active member has already stored (see
             // defaultConsumerUpdateHandler()). Inside the try so the id is still
             // released when the store fails (a loss not detected yet, or
-            // reconnect off).
+            // reconnect off). The offset of a stream that was deleted and
+            // recreated is not stored on the new one (#1104).
             if (
                 $canSend
                 && $this->autoCommit > 0
                 && $this->name !== null
                 && $this->messagesProcessed > 0
                 && $this->active
+                && !$this->subscription->isRestartPending()
             ) {
                 $this->storeOffset($this->lastOffset);
             }
