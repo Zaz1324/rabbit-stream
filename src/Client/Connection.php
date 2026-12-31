@@ -1711,7 +1711,7 @@ class Connection implements ConnectionInterface
      *                                 (storeOffset()/queryOffset()) and for
      *                                 $singleActiveConsumer.
      * @param int $autoCommit Number of messages between automatic offset commits;
-     *                                 `0` disables auto-commit.
+     *                                 `0` disables the count trigger.
      * @param int $initialCredit Initial (and minimum) number of chunks in flight,
      *                                 1..Consumer::MAX_CREDIT.
      * @param array<int, string> $filterValues Stream filtering values, sent as `filter.0`,
@@ -1744,6 +1744,8 @@ class Connection implements ConnectionInterface
      *                                 message. Null keeps every message (#1155).
      * @param float|null $autoCommitIntervalSeconds Time-based auto-commit trigger in seconds,
      *                                 passed through from createConsumer() (#1158).
+     *                                 Enables auto-commit on its own: close() and a deactivation then
+     *                                 also store the final offset.
      * @return ConsumerInterface A subscribed consumer whose subscription id stays reserved
      *                                 by this connection until the consumer is closed.
      * @throws ConnectionException If the socket is not connected, a write or read fails, or
@@ -1755,7 +1757,7 @@ class Connection implements ConnectionInterface
      *                                 negative, $maxDecodeDepth is below 1,
      *                                 $singleActiveConsumer is set without $name, $name is
      *                                 longer than 255 bytes while $singleActiveConsumer is set
-     *                                 or $autoCommit is above 0, or the serialized request
+     *                                 or auto-commit is enabled, or the serialized request
      *                                 exceeds the negotiated outgoing frame size.
      * @throws ProtocolException If the broker rejects the Subscribe with a non-OK response
      *                                 code, or the response has an unexpected command or version.
@@ -1970,6 +1972,8 @@ class Connection implements ConnectionInterface
      *                                 partition Consumer (#1155).
      * @param float|null $autoCommitIntervalSeconds Time-based auto-commit interval in seconds, passed
      *                                 through to every partition Consumer (#1158).
+     *                                 Enables auto-commit on its own: close() and a deactivation then
+     *                                 also store the final offset.
      * @return SuperStreamConsumerInterface A consumer aggregating one plain Consumer per
      *                                 partition.
      * @throws ProtocolException If the super stream does not exist or has zero partitions,
@@ -1984,7 +1988,7 @@ class Connection implements ConnectionInterface
      *                                 (including a non-positive $maxBufferSize),
      *                                 $singleActiveConsumer is set without $name, $name is
      *                                 longer than 255 bytes while $singleActiveConsumer is set
-     *                                 or $autoCommit is above 0, or a partitions() request
+     *                                 or auto-commit is enabled, or a partitions() request
      *                                 or a per-partition Subscribe request exceeds the
      *                                 negotiated outgoing frame size.
      * @throws DeserializationException If a response frame cannot be deserialized.
