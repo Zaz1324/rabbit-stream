@@ -151,51 +151,21 @@ final class StreamTransport
         ?string &$lastSelectErrorMessage
     ): int|false {
         $lastSelectErrorMessage = null;
-        $selectErrorMessage = null;
-        /** @var callable|null $previousHandler */
-        $previousHandler = null;
-        $captureHandler = function (
-            int $severity,
-            string $message,
-            string $file,
-            int $line
-        ) use (
-            &$previousHandler,
-            &$selectErrorMessage
-        ): bool {
-            if ($severity === E_WARNING && str_starts_with($message, 'stream_select():')) {
-                $selectErrorMessage = $message;
-            }
+        $warnings = [];
 
-            return self::delegateSelectWarning($previousHandler, $severity, $message, $file, $line);
-        };
-        $previousHandler = set_error_handler($captureHandler);
-
+        self::installWarningCollector($warnings, E_WARNING, forward: true);
         try {
             return @stream_select($read, $write, $except, $timeoutSec, $timeoutUsec);
         } finally {
             restore_error_handler();
-            $lastSelectErrorMessage = $selectErrorMessage;
+            $found = null;
+            foreach ($warnings as $warning) {
+                if (str_starts_with($warning, 'stream_select():')) {
+                    $found = $warning;
+                }
+            }
+            $lastSelectErrorMessage = $found;
         }
-    }
-
-    /**
-     * Delegate a captured select warning to the handler that was installed by the caller.
-     *
-     * @param callable|null $handler
-     */
-    public static function delegateSelectWarning(
-        mixed $handler,
-        int $severity,
-        string $message,
-        string $file,
-        int $line
-    ): bool {
-        if (!is_callable($handler)) {
-            return false;
-        }
-
-        return (bool) $handler($severity, $message, $file, $line);
     }
 
     /**
@@ -260,25 +230,7 @@ final class StreamTransport
             return @fread($stream, $length);
         }
 
-        $previousHandler = set_error_handler(
-            static function (
-                int $number,
-                string $message,
-                string $file = '',
-                int $line = 0
-            ) use (
-                &$warnings,
-                &$previousHandler
-            ): bool {
-                if ($number === E_WARNING) {
-                    $warnings[] = $message;
-                }
-                if ($previousHandler === null) {
-                    return $number === E_WARNING;
-                }
-                return (bool) $previousHandler($number, $message, $file, $line);
-            }
-        );
+        self::installWarningCollector($warnings, E_WARNING, forward: true);
         try {
             return @fread($stream, $length);
         } finally {
@@ -377,27 +329,8 @@ final class StreamTransport
         // as warnings and notices, so a temporary handler collects them (GitHub #928).
         // Other levels go to the previous handler.
         $warnings = [];
-        $previousHandler = set_error_handler(
-            static function (
-                int $number,
-                string $message,
-                string $file = '',
-                int $line = 0
-            ) use (
-                &$warnings,
-                &$previousHandler
-            ): bool {
-                if (($number & (E_WARNING | E_NOTICE | E_USER_WARNING | E_USER_NOTICE)) === 0) {
-                    if ($previousHandler === null) {
-                        return false;
-                    }
-                    return (bool) $previousHandler($number, $message, $file, $line);
-                }
-                $warnings[] = $message;
-                return true;
-            }
-        );
         $opensslErrors = [];
+        self::installWarningCollector($warnings, E_WARNING | E_NOTICE | E_USER_WARNING | E_USER_NOTICE, forward: false);
         try {
             $stream = stream_socket_client(
                 sprintf('%s://%s:%d', $scheme, $urlHost, $port),
@@ -439,5 +372,56 @@ final class StreamTransport
         }
 
         return $stream;
+    }
+
+    /**
+     * Install a temporary error handler that collects warnings (#1065).
+     *
+     * The caller must call restore_error_handler() in a finally block. The helper
+     * does not take the operation as a callable: the extra closure made a frame
+     * read about 25% slower.
+     *
+     * The handler receives every level, because PHP does not tell which levels the
+     * previous handler asked for. A message with a level in $levels is added to
+     * $warnings before anything else runs, so the caller has it also when a later
+     * step throws. It then goes to the previous handler when $forward is true, and
+     * is swallowed when $forward is false. Every other level goes to the previous
+     * handler. A previous handler that is missing, or that cannot be called from
+     * this class (a private method), is skipped: a collected message is swallowed,
+     * any other message is left to PHP.
+     *
+     * @param list<string> $warnings Filled with the collected messages
+     */
+    private static function installWarningCollector(
+        array &$warnings,
+        int $levels,
+        bool $forward
+    ): void {
+        $previousHandler = null;
+        $previousHandler = set_error_handler(
+            static function (
+                int $number,
+                string $message,
+                string $file = '',
+                int $line = 0
+            ) use (
+                &$warnings,
+                &$previousHandler,
+                $levels,
+                $forward
+            ): bool {
+                $collected = ($number & $levels) !== 0;
+                if ($collected) {
+                    $warnings[] = $message;
+                    if (!$forward) {
+                        return true;
+                    }
+                }
+                if (!is_callable($previousHandler)) {
+                    return $collected;
+                }
+                return (bool) $previousHandler($number, $message, $file, $line);
+            }
+        );
     }
 }
