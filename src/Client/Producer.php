@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace CrazyGoat\RabbitStream\Client;
 
+use CrazyGoat\RabbitStream\Contract\MetricsCollectorInterface;
 use CrazyGoat\RabbitStream\Contract\ProducerInterface;
 use CrazyGoat\RabbitStream\Enum\KeyEnum;
 use CrazyGoat\RabbitStream\Enum\ResponseCodeEnum;
@@ -192,6 +193,7 @@ class Producer implements ProducerInterface
      * @param float|null $lingerSeconds Flush the send() buffer once its oldest message is
      *                                 this many seconds old (#1154). Requires $batchSize; must be
      *                                 greater than 0 when set. Null (the default) disables it.
+     * @param MetricsCollectorInterface|null $metricsCollector Optional metrics hooks (#1156).
      * @param int|null $sequenceFloor Lowest broker sequence to continue above, or
      *                          null for none. Connection::createSuperStreamProducer()
      *                          passes the sequence a 1.x client stored under the old
@@ -233,6 +235,7 @@ class Producer implements ProducerInterface
         private readonly ?int $batchSize = null,
         private readonly ?float $lingerSeconds = null,
         private readonly int $maxUncompressedBatchSize = self::DEFAULT_MAX_UNCOMPRESSED_BATCH_SIZE,
+        private ?MetricsCollectorInterface $metricsCollector = null,
     ) {
         if ($this->maxUncompressedBatchSize < 1) {
             throw new InvalidArgumentException('maxUncompressedBatchSize must be at least 1');
@@ -338,6 +341,65 @@ class Producer implements ProducerInterface
     }
 
     /**
+     * Set (or clear) the metrics collector reported to by this producer (#1156).
+     *
+     * @param MetricsCollectorInterface|null $collector The collector, or null to disable.
+     * Connection::setMetricsCollector() calls this for every tracked producer.
+     */
+    public function setMetricsCollector(?MetricsCollectorInterface $collector): void
+    {
+        $this->metricsCollector = $collector;
+    }
+
+    private function notifyMessagePublished(int $publishingId): void
+    {
+        if (!$this->metricsCollector instanceof MetricsCollectorInterface) {
+            return;
+        }
+        try {
+            $this->metricsCollector->messagePublished($publishingId);
+        } catch (\Throwable $exception) {
+            $this->logger->error('Metrics collector failed on messagePublished', [
+                'publishingId' => $publishingId,
+                'exception' => $exception,
+            ]);
+        }
+    }
+
+    private function notifyMessageConfirmed(int $publishingId): void
+    {
+        if (!$this->metricsCollector instanceof MetricsCollectorInterface) {
+            return;
+        }
+        try {
+            $this->metricsCollector->messageConfirmed($publishingId);
+        } catch (\Throwable $exception) {
+            $this->logger->error('Metrics collector failed on messageConfirmed', [
+                'publishingId' => $publishingId,
+                'exception' => $exception,
+            ]);
+        }
+    }
+
+    private function notifyPublishFailed(
+        int $publishingId,
+        int $errorCode,
+        string $errorMessage
+    ): void {
+        if (!$this->metricsCollector instanceof MetricsCollectorInterface) {
+            return;
+        }
+        try {
+            $this->metricsCollector->publishFailed($publishingId, $errorCode, $errorMessage);
+        } catch (\Throwable $exception) {
+            $this->logger->error('Metrics collector failed on publishFailed', [
+                'publishingId' => $publishingId,
+                'exception' => $exception,
+            ]);
+        }
+    }
+
+    /**
      * Report and account for every publish whose outcome is now unknowable.
      * Clearing the set before callbacks prevents re-entrant notifications from
      * reporting an id twice.
@@ -383,7 +445,7 @@ class Producer implements ProducerInterface
             'publishingIds' => array_slice($lost, 0, StreamConnection::MAX_LOGGED_PUBLISHING_IDS),
         ]);
 
-        $failure = $this->notifyLost($lost, $code);
+        $failure = $this->notifyLost($lost, $code, $reason);
         if ($failure instanceof \Throwable) {
             throw $failure;
         }
@@ -395,17 +457,21 @@ class Producer implements ProducerInterface
      *
      * @param int[] $lost Publishing ids reported lost, in report order.
      * @param int $code Error code put on each failed ConfirmationStatus.
+     * @param string $reason Human-readable loss reason for the metrics collector (#1156).
      * @return \Throwable|null The first callback exception, for the caller to
      *                         rethrow (or ignore, when the loss is not an error
      *                         of the operation that triggered it).
      */
-    private function notifyLost(array $lost, int $code): ?\Throwable
+    private function notifyLost(array $lost, int $code, string $reason): ?\Throwable
     {
+        $failure = null;
+        foreach ($lost as $id) {
+            $this->notifyPublishFailed($id, $code, $reason);
+        }
         if (!$this->onConfirm instanceof \Closure) {
             return null;
         }
 
-        $failure = null;
         foreach ($lost as $id) {
             try {
                 ($this->onConfirm)(new ConfirmationStatus(false, errorCode: $code, publishingId: $id));
@@ -438,6 +504,10 @@ class Producer implements ProducerInterface
             onConfirm: function (array $publishingIds): void {
                 $failure = null;
                 foreach ($publishingIds as $id) {
+                    // close() already reported this id as failed (drain timeout).
+                    if (isset($this->drainTimeoutReportedIds[$id])) {
+                        continue;
+                    }
                     // A duplicate confirm for an id that is no longer
                     // outstanding is ignored: decrementing a bare counter for
                     // it used to drift pendingConfirms far enough that
@@ -453,6 +523,9 @@ class Producer implements ProducerInterface
                             continue;
                         }
                         unset($this->pendingConfirms[$linkedId]);
+                        if ($this->metricsCollector instanceof MetricsCollectorInterface) {
+                            $this->notifyMessageConfirmed($linkedId);
+                        }
                         if ($this->onConfirm instanceof \Closure) {
                             try {
                                 ($this->onConfirm)(new ConfirmationStatus(true, publishingId: $linkedId));
@@ -486,7 +559,10 @@ class Producer implements ProducerInterface
                     $publishingId = $error->getPublishingId();
                     // A duplicate error for an id that is no longer outstanding
                     // has already been reported; ignore it (GitHub #521).
-                    if (!isset($this->pendingConfirms[$publishingId])) {
+                    if (
+                        !isset($this->pendingConfirms[$publishingId])
+                        || isset($this->drainTimeoutReportedIds[$publishingId])
+                    ) {
                         continue;
                     }
                     $linkedIds = $this->linkedConfirmGroups[$publishingId] ?? [$publishingId];
@@ -496,6 +572,11 @@ class Producer implements ProducerInterface
                             continue;
                         }
                         unset($this->pendingConfirms[$linkedId]);
+                        $this->notifyPublishFailed(
+                            $linkedId,
+                            $error->getCode(),
+                            sprintf('broker publish error 0x%04x', $error->getCode())
+                        );
                         if ($this->onConfirm instanceof \Closure) {
                             try {
                                 ($this->onConfirm)(new ConfirmationStatus(
@@ -640,8 +721,12 @@ class Producer implements ProducerInterface
             $this->publisherId,
             new PublishedMessage($this->publishingId, AmqpMessageEncoder::encodeDataSection($message))
         ), $timeout);
-        $this->pendingConfirms[$this->publishingId] = true;
-        $this->publishingId++;
+        $publishingId = $this->publishingId++;
+        $this->pendingConfirms[$publishingId] = true;
+        // Last: the collector may call back into this producer.
+        if ($this->metricsCollector instanceof MetricsCollectorInterface) {
+            $this->notifyMessagePublished($publishingId);
+        }
     }
 
     /**
@@ -711,8 +796,12 @@ class Producer implements ProducerInterface
                 )
             ), $timeout);
         }
-        $this->pendingConfirms[$this->publishingId] = true;
-        $this->publishingId++;
+        $publishingId = $this->publishingId++;
+        $this->pendingConfirms[$publishingId] = true;
+        // Last: the collector may call back into this producer.
+        if ($this->metricsCollector instanceof MetricsCollectorInterface) {
+            $this->notifyMessagePublished($publishingId);
+        }
     }
 
     /**
@@ -745,7 +834,8 @@ class Producer implements ProducerInterface
             return;
         }
         $this->flushBuffer($timeout);
-        $this->sendBatchInternal($messages, $timeout);
+        $firstId = $this->sendBatchInternal($messages, $timeout);
+        $this->notifyPublishedRange($firstId, count($messages));
     }
 
     /**
@@ -774,13 +864,30 @@ class Producer implements ProducerInterface
             return;
         }
         $messages = $this->buffer;
-        $this->sendBatchInternal($messages, $timeout);
+        $firstId = $this->sendBatchInternal($messages, $timeout);
         $this->buffer = [];
         $this->bufferedSince = null;
+        $this->notifyPublishedRange($firstId, count($messages));
     }
 
-    /** @param string[] $messages */
-    private function sendBatchInternal(array $messages, ?float $timeout = null): void
+    /**
+     * Report written messages. Call only when all producer state is updated:
+     * the collector may call back into this producer.
+     */
+    private function notifyPublishedRange(int $firstId, int $count): void
+    {
+        for ($id = $firstId; $id < $firstId + $count; $id++) {
+            if ($this->metricsCollector instanceof MetricsCollectorInterface) {
+                $this->notifyMessagePublished($id);
+            }
+        }
+    }
+
+    /**
+     * @param string[] $messages
+     * @return int Publishing id of the first message.
+     */
+    private function sendBatchInternal(array $messages, ?float $timeout = null): int
     {
         if ($this->maxPendingConfirms > 0 && count($messages) > $this->maxPendingConfirms) {
             throw new InvalidArgumentException(
@@ -801,10 +908,13 @@ class Producer implements ProducerInterface
         }
         // Counters advance only after a successful write — see send() (#395).
         $this->connection->sendMessage(new PublishRequestV1($this->publisherId, ...$published), $timeout);
-        for ($id = $this->publishingId; $id < $publishingId; $id++) {
+        $firstId = $this->publishingId;
+        for ($id = $firstId; $id < $publishingId; $id++) {
             $this->pendingConfirms[$id] = true;
         }
         $this->publishingId = $publishingId;
+
+        return $firstId;
     }
 
     /**
@@ -946,6 +1056,7 @@ class Producer implements ProducerInterface
             $this->linkedConfirmGroups[$leadId] = $linkedIds;
         }
         $this->publishingId = $leadId + $count;
+        $this->notifyPublishedRange($leadId, $count);
     }
 
     private function uncompressedBatchTooLarge(): InvalidArgumentException
@@ -1195,7 +1306,7 @@ class Producer implements ProducerInterface
         foreach ($lost as $lostId) {
             $this->drainTimeoutReportedIds[$lostId] = true;
         }
-        $this->notifyLost($lost, self::DRAIN_TIMEOUT_ERROR_CODE);
+        $this->notifyLost($lost, self::DRAIN_TIMEOUT_ERROR_CODE, 'close confirm drain timeout');
     }
 
     /**

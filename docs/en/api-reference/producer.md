@@ -187,6 +187,17 @@ $producer->sendBatch($messages);
 
 ---
 
+### setMetricsCollector()
+
+Set (or clear) the metrics collector reported to by this producer (#1156).
+
+```php
+public function setMetricsCollector(?MetricsCollectorInterface $collector): void
+```
+
+`Connection::setMetricsCollector()` calls this for every tracked producer. The method
+is on the `Producer` class, not on `ProducerInterface`.
+
 ### flush()
 
 Publish every message buffered by `send()` as one batch (#1165).

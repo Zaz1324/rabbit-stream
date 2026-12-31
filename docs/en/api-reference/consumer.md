@@ -31,6 +31,7 @@ class Consumer
         ?float $autoCommitIntervalSeconds = null,
         ?LoggerInterface $logger = null,
         int $maxUncompressedChunkSize = OsirisChunkParser::DEFAULT_MAX_UNCOMPRESSED_CHUNK_SIZE,
+        ?MetricsCollectorInterface $metricsCollector = null,
     );
     
     // Reading methods
@@ -245,6 +246,19 @@ $messages = $consumer->read(timeout: 10.0);
 - Every `Message` returned carries this consumer's stream name — see [`Message::getStream()`](message.md#getstream)
 
 ---
+
+### setMetricsCollector()
+
+Set (or clear) the metrics collector reported to by this consumer (#1156):
+`messageDelivered()` fires for each message that enters the buffer (see the
+[Metrics guide](../guide/metrics.md)).
+
+```php
+public function setMetricsCollector(?MetricsCollectorInterface $collector): void
+```
+
+`Connection::setMetricsCollector()` calls this for every tracked consumer. The method
+is on the `Consumer` class, not on `ConsumerInterface`.
 
 ### readOne()
 

@@ -10,6 +10,7 @@ use CrazyGoat\RabbitStream\Client\Routing\RoutingStrategy;
 use CrazyGoat\RabbitStream\Contract\AddressResolverInterface;
 use CrazyGoat\RabbitStream\Contract\ConnectionInterface;
 use CrazyGoat\RabbitStream\Contract\ConsumerInterface;
+use CrazyGoat\RabbitStream\Contract\MetricsCollectorInterface;
 use CrazyGoat\RabbitStream\Contract\ProducerInterface;
 use CrazyGoat\RabbitStream\Contract\SuperStreamConsumerInterface;
 use CrazyGoat\RabbitStream\Contract\SuperStreamProducerInterface;
@@ -107,6 +108,13 @@ class Connection implements ConnectionInterface
 
     /** @var array<int, Consumer> Live consumers, keyed by subscription id — also the id allocation map */
     private array $consumers = [];
+    private ?MetricsCollectorInterface $metricsCollector = null;
+
+    /** True while reconnect() dials: the loss of an attempt's socket is not a lost session (#1156). */
+    private bool $dialing = false;
+
+    /** True when a reconnect happened before the loss before it was reported (#1156). */
+    private bool $reconnectedUnreported = false;
 
     /** @var array<int, \WeakReference<SuperStreamProducer>> Super-stream producers to mark partition-stale after a reconnect (#1131) */
     private array $superStreamProducers = [];
@@ -331,6 +339,17 @@ class Connection implements ConnectionInterface
             $openResponse->getAdvertisedPort(),
             $maxPublishers,
             $maxSubscribers,
+        );
+        // Metrics (#1156): a weak observer so the StreamConnection does not
+        // keep this Connection alive through the closure.
+        $connectionRef = \WeakReference::create($connection);
+        $streamConnection->setConnectionLostObserver(
+            static function (string $reason) use ($connectionRef): void {
+                $target = $connectionRef->get();
+                if ($target !== null) {
+                    $target->notifyMetricsConnectionLost($reason);
+                }
+            }
         );
 
         // Opt-in automatic reconnect (#916): the handler redials this very
@@ -566,6 +585,67 @@ class Connection implements ConnectionInterface
     }
 
     /**
+     * Set (or clear) the metrics collector for this connection (#1156).
+     *
+     * @param MetricsCollectorInterface|null $collector The collector, or null to disable.
+     *
+     * The collector is propagated to every producer and consumer this
+     * connection has already created and to those created later (including
+     * super-stream partitions). Calls are synchronous; a throwing collector
+     * is caught and logged and never changes publish/consume behaviour.
+     */
+    public function setMetricsCollector(?MetricsCollectorInterface $collector): void
+    {
+        $this->metricsCollector = $collector;
+        foreach ($this->producers as $producer) {
+            $producer->setMetricsCollector($collector);
+        }
+        foreach ($this->consumers as $consumer) {
+            $consumer->setMetricsCollector($collector);
+        }
+    }
+
+    private function notifyMetricsConnectionLost(string $reason): void
+    {
+        if ($this->dialing) {
+            return;
+        }
+        // A loss handler reconnected before this loss was reported.
+        $reconnected = $this->reconnectedUnreported;
+        $this->reconnectedUnreported = false;
+        if ($this->metricsCollector instanceof MetricsCollectorInterface) {
+            try {
+                $this->metricsCollector->connectionLost($reason);
+            } catch (\Throwable $exception) {
+                $this->logger->error('Metrics collector failed on connectionLost', [
+                    'exception' => $exception,
+                ]);
+            }
+        }
+        if ($reconnected) {
+            $this->notifyMetricsReconnected();
+        }
+    }
+
+    private function notifyMetricsReconnected(): void
+    {
+        if ($this->streamConnection->isLossUnreported()) {
+            $this->reconnectedUnreported = true;
+            return;
+        }
+        if (!$this->metricsCollector instanceof MetricsCollectorInterface) {
+            return;
+        }
+        try {
+            $this->metricsCollector->connectionReconnected();
+        } catch (\Throwable $exception) {
+            $this->logger->error('Metrics collector failed on connectionReconnected', [
+                'exception' => $exception,
+            ]);
+        }
+    }
+
+    /**
      * Reopen the socket and replay the handshake after an opt-in automatic reconnect.
      *
      * Runs from the handler that {@see create()} installs on the
@@ -639,6 +719,7 @@ class Connection implements ConnectionInterface
         // An absolute limit for the handshake reads: with heartbeats on, a peer
         // that sends slowly would otherwise restart the read timeout (#1000).
         $this->streamConnection->setReadDeadline($deadline);
+        $this->dialing = true;
 
         try {
             while ($attempt < $settings->maxAttempts) {
@@ -705,6 +786,7 @@ class Connection implements ConnectionInterface
                     throw $exception;
                 }
 
+                $this->dialing = false;
                 $this->logger->info('Connection re-established', [
                     'attempt' => $attempt,
                     'maxAttempts' => $settings->maxAttempts,
@@ -752,6 +834,8 @@ class Connection implements ConnectionInterface
                     $superConsumer->markPartitionsStale();
                 }
 
+                $this->notifyMetricsReconnected();
+
                 return;
             }
 
@@ -772,6 +856,7 @@ class Connection implements ConnectionInterface
                 $lastFailure
             );
         } finally {
+            $this->dialing = false;
             $this->streamConnection->setSocketTimeout($observedSocketTimeout);
             $this->streamConnection->setReadDeadline(null);
         }
@@ -1626,6 +1711,7 @@ class Connection implements ConnectionInterface
             batchSize: $batchSize,
             lingerSeconds: $lingerSeconds,
             maxUncompressedBatchSize: $maxUncompressedBatchSize,
+            metricsCollector: $this->metricsCollector,
         );
         $this->producers[$publisherId] = $producer;
         return $producer;
@@ -1835,6 +1921,7 @@ class Connection implements ConnectionInterface
             autoCommitIntervalSeconds: $autoCommitIntervalSeconds,
             logger: $this->logger,
             maxUncompressedChunkSize: $maxUncompressedChunkSize,
+            metricsCollector: $this->metricsCollector,
         );
         $this->consumers[$subscriptionId] = $consumer;
         return $consumer;

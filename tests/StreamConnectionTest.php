@@ -13,6 +13,7 @@ use CrazyGoat\RabbitStream\Exception\ConnectionException;
 use CrazyGoat\RabbitStream\Exception\DeserializationException;
 use CrazyGoat\RabbitStream\Exception\InvalidArgumentException;
 use CrazyGoat\RabbitStream\Exception\ProtocolException;
+use CrazyGoat\RabbitStream\Exception\RabbitStreamExceptionInterface;
 use CrazyGoat\RabbitStream\Exception\TimeoutException;
 use CrazyGoat\RabbitStream\Internal\StreamTransport;
 use CrazyGoat\RabbitStream\Request\CreateRequestV1;
@@ -35,6 +36,7 @@ use CrazyGoat\RabbitStream\VO\CommandVersion;
 use CrazyGoat\RabbitStream\VO\OffsetSpec;
 use CrazyGoat\RabbitStream\VO\PublishedMessage;
 use CrazyGoat\RabbitStream\VO\TlsConfig;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
@@ -3513,6 +3515,162 @@ class StreamConnectionTest extends TestCase
         }
     }
 
+    public function testConnectionLostObserverRunsWithoutHandlersAndNeverPropagates(): void
+    {
+        // GitHub #1156: the metrics observer runs once per failed connection,
+        // even with no per-id handlers, and a throwing observer is logged,
+        // not propagated into the transport failure.
+        $reasons = [];
+        $observer = static function (string $reason) use (&$reasons): void {
+            $reasons[] = $reason;
+            throw new \RuntimeException('observer boom');
+        };
+        foreach (['markDisconnected', 'closeAfterFailure'] as $failurePath) {
+            [$client, $server] = $this->socketPair();
+            $connection = new StreamConnection('127.0.0.1', 5552);
+            $this->injectSocket($connection, $client);
+            $connection->setConnectionLostObserver($observer);
+
+            $method = new \ReflectionMethod($connection, $failurePath);
+            $this->assertNull($method->invoke($connection, "{$failurePath}: socket gone"));
+            $method->invoke($connection, 'again');
+            $connection->close();
+
+            fclose($server);
+        }
+
+        $this->assertSame(['markDisconnected: socket gone', 'closeAfterFailure: socket gone'], $reasons);
+    }
+
+    public function testDeliberateCloseIsNotReportedAsALostConnection(): void
+    {
+        [$client, $server] = $this->socketPair();
+        $connection = new StreamConnection('127.0.0.1', 5552);
+        $this->injectSocket($connection, $client);
+        $reasons = [];
+        $connection->setConnectionLostObserver(
+            static function (string $reason) use (&$reasons): void {
+                $reasons[] = $reason;
+            }
+        );
+
+        $connection->close();
+
+        $this->assertSame([], $reasons);
+        fclose($server);
+    }
+
+    public function testConnectionLostObserverRunsAfterTheLossHandlersAlsoWhenOneThrows(): void
+    {
+        [$client, $server] = $this->socketPair();
+        $connection = new StreamConnection('127.0.0.1', 5552);
+        $this->injectSocket($connection, $client);
+        $events = [];
+        $connection->registerConnectionLostHandler(1, function (string $reason) use (&$events, $connection): void {
+            $events[] = "handler {$reason} " . ($connection->isLossUnreported() ? 'unreported' : 'reported');
+            throw new \RuntimeException('handler boom');
+        });
+        $connection->setConnectionLostObserver(function (string $reason) use (&$events, $connection): void {
+            $events[] = "observer {$reason} " . ($connection->isLossUnreported() ? 'unreported' : 'reported');
+        });
+
+        (new \ReflectionMethod($connection, 'closeAfterFailure'))->invoke($connection, 'cause');
+
+        // The handlers keep the text of close(); only the observer gets the cause.
+        $this->assertSame(['handler Connection was closed unreported', 'observer cause reported'], $events);
+        fclose($server);
+    }
+
+    public function testIsConnectedIsTrueWhenTheObserverReconnected(): void
+    {
+        [$client, $server] = $this->socketPair();
+        [$second, $secondServer] = $this->socketPair();
+        $connection = new StreamConnection('127.0.0.1', 5552);
+        $this->injectSocket($connection, $client);
+        $connection->setConnectionLostObserver(function () use ($connection, $second): void {
+            $this->injectSocket($connection, $second);
+        });
+        fclose($client);
+
+        // A false answer would make ensureConnected() drop the new socket and dial again.
+        $this->assertTrue($connection->isConnected());
+
+        fclose($server);
+        fclose($secondServer);
+    }
+
+    /** @return iterable<string, array{string, string}> */
+    public static function failedConnections(): iterable
+    {
+        yield 'peer closes' => ['', 'Connection closed by peer'];
+        yield 'short frame' => [pack('N', 1) . 'x', 'Received a frame with an invalid size'];
+        yield 'huge frame' => [pack('Nn', 0x7fffffff, 1), 'Received a frame over the maximum frame size'];
+        yield 'stalled frame' => [pack('N', 20), 'Read timed out inside a frame'];
+        yield 'broker close' => [
+            pack('N', 17) . pack('nnNn', 0x0016, 1, 7, 320) . pack('n', 5) . 'bye!!',
+            'Broker closed the connection: code 320, bye!!',
+        ];
+    }
+
+    #[DataProvider('failedConnections')]
+    public function testConnectionLostObserverGetsTheCause(string $bytes, string $cause): void
+    {
+        [$client, $server] = $this->socketPair();
+        $connection = new StreamConnection('127.0.0.1', 5552, socketTimeout: 0.1);
+        $this->injectSocket($connection, $client);
+        $reasons = [];
+        $connection->setConnectionLostObserver(
+            static function (string $reason) use (&$reasons): void {
+                $reasons[] = $reason;
+            }
+        );
+        fwrite($server, $bytes);
+        if ($bytes === '') {
+            fclose($server);
+        }
+
+        try {
+            $connection->readLoop(maxFrames: 1, timeout: 1.0);
+        } catch (RabbitStreamExceptionInterface) {
+            // Every case except the broker Close also fails the read.
+        }
+
+        $this->assertSame([$cause], $reasons);
+    }
+
+    public function testConnectionLostObserverGetsTheHeartbeatTimeout(): void
+    {
+        [$client, $server] = $this->socketPair();
+        $connection = new StreamConnection('127.0.0.1', 5552);
+        $this->injectSocket($connection, $client);
+        $connection->setHeartbeatInterval(1);
+        // Set after the interval, which restarts the clock: the peer is long silent.
+        $this->streamProperty($connection, 'lastReadAt')->setValue($connection, 0.0);
+        $reasons = [];
+        $connection->setConnectionLostObserver(
+            static function (string $reason) use (&$reasons): void {
+                $reasons[] = $reason;
+            }
+        );
+
+        try {
+            (new \ReflectionMethod($connection, 'maintainHeartbeat'))->invoke($connection);
+        } catch (RabbitStreamExceptionInterface) {
+        }
+
+        $this->assertSame(['Heartbeat timeout: no data from the broker'], $reasons);
+        fclose($server);
+    }
+
+    /** @return array{resource, resource} */
+    private function socketPair(): array
+    {
+        $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        $this->assertNotFalse($pair);
+
+        return [$pair[0], $pair[1]];
+    }
+
     private function buildFrame(int $key, int $version, string $content = ''): string
     {
         $payload = pack('nn', $key, $version) . $content;
@@ -3959,7 +4117,6 @@ class StreamConnectionTest extends TestCase
         fclose($serverSocket);
         fclose($clientSocket);
     }
-
 
     public function testLargePublishFrameLogsOnlyBoundedMetadata(): void
     {
