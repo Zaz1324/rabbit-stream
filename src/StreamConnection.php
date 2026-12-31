@@ -110,6 +110,8 @@ class StreamConnection
     private array $pendingResponses = [];
     private bool $running = false;
     private bool $stopRequested = false;
+    /** @var \WeakReference<Throwable>|null The latest exception of a server-push handler. */
+    private ?\WeakReference $handlerFailure = null;
     private readonly bool $debugLogging;
 
     /** @var array<int, array{onConfirm: callable, onError: callable}> */
@@ -622,6 +624,8 @@ class StreamConnection
      * following one reconnects.
      *
      * @throws ConnectionException If a reconnect is attempted and cannot be completed.
+     * @throws \CrazyGoat\RabbitStream\Exception\ProtocolException If the broker rejects the
+     *                             handshake of the reconnect, for example the credentials.
      */
     public function ensureConnected(): void
     {
@@ -1012,6 +1016,27 @@ class StreamConnection
     public function unregisterConnectionLostHandler(int $handlerId): void
     {
         unset($this->connectionLostHandlers[$handlerId]);
+    }
+
+    /**
+     * Close the socket because an established connection failed. Unlike close(), the
+     * metrics observer gets connectionLost(). A throwing connection-lost handler is logged.
+     *
+     * @internal Called by Connection when a credential renewal fails (#1157).
+     */
+    public function closeAsFailed(string $reason): void
+    {
+        $this->closeAfterFailure($reason);
+    }
+
+    /**
+     * Whether the latest exception that left a server-push handler is this one.
+     *
+     * @internal Called by Connection to tell it from a transport failure (#1157).
+     */
+    public function wasThrownByHandler(Throwable $exception): bool
+    {
+        return $this->handlerFailure?->get() === $exception;
     }
 
     /**
@@ -1770,6 +1795,7 @@ class StreamConnection
                 try {
                     $this->dispatchServerPush($frame);
                 } catch (Throwable $exception) {
+                    $this->handlerFailure = \WeakReference::create($exception);
                     // The caller gets this exception, not the reply it waits for.
                     // Drop that reply when it arrives, as for a timed-out request.
                     if ($expectedCorrelationId !== null) {
