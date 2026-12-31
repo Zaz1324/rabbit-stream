@@ -602,8 +602,8 @@ or auto-commit does not use the old offset on the new stream.
 public function resubscribeIfLost(): bool
 ```
 
-Attempts one re-subscribe right now, instead of waiting for the next
-`read()`/`readOne()`. Returns `true` when the subscription is live (or was
+Attempts one re-subscribe when it is due, instead of waiting for the next
+`read()`/`readOne()`. During the back-off it returns `false` without a request. Returns `true` when the subscription is live (or was
 never lost) and `false` when the stream is still missing, or its statistics are not
 settled after a leader election, and the next attempt has been scheduled (back-off
 grows from 50 ms to 1 s). Broker errors other
@@ -617,7 +617,13 @@ stream was deleted and created again. When the client services the
 stream (`committed_offset` and `last_chunk_id` both -1) proves the recreate, and a recreated stream that
 is shorter than what was consumed is caught by its committed offset. The probe
 is one synchronous round trip with a 5 s timeout, so the call that services the
-frame can overrun its own timeout by up to that value. A recreate that is
+frame can overrun its own timeout by up to that value. One `MetadataUpdate` starts
+one probe for all consumers of the stream on the connection, and each applies the
+answer to its own progress. A probe without a clear answer is not repeated; the
+re-subscribe asks for the statistics again at the next `read()`/`readOne()`, so a
+stream that is recreated and grows past the last offset before that is not
+detected. That request backs off only while the stream is unavailable or not
+settled; a timeout or an unexpected reply is thrown. A recreate that is
 already repopulated when the frame is serviced looks like a healthy stream and
 is not detected.
 
